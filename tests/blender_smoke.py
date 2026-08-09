@@ -142,6 +142,13 @@ def run() -> None:
         bake_report = json.loads((artifact_dir / "bake_report.json").read_text())
         if bake_report["backend"] != "cycles_capture":
             raise AssertionError("bake_report backend mismatch")
+        if bake_report.get("ray_cast_acceleration") != "global_bvh":
+            raise AssertionError(
+                "cycles_capture did not use the evaluated-scene BVH: "
+                f"{bake_report.get('ray_cast_acceleration')}"
+            )
+        if bake_report.get("bvh_polygons", 0) <= 0:
+            raise AssertionError("cycles_capture BVH report has no polygons")
         if bake_report["escape_segments"] <= 0:
             raise AssertionError("cycles_capture bake recorded no escape segments")
         if "reference_check" in bake_report:

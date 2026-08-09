@@ -17,6 +17,24 @@ from .lights import AnyLight, LightRig, QuadLight, SphereLight
 from .path_cache import load_arrays
 
 
+def _accumulate_rows(target: np.ndarray, pixels: np.ndarray, values: np.ndarray) -> None:
+    """Accumulate RGB rows into pixels with a dense reduction.
+
+    This is equivalent to ``np.add.at(target, pixels, values)`` for valid cache
+    indices, but ``bincount`` avoids the deliberately unbuffered ufunc scatter.
+    Main NRP's S3 exporter found the same replacement to be its largest measured
+    CPU throughput win.
+    """
+    if pixels.size == 0:
+        return
+    for channel in range(target.shape[1]):
+        target[:, channel] += np.bincount(
+            pixels,
+            weights=values[:, channel],
+            minlength=target.shape[0],
+        )
+
+
 def segment_hits_sphere(
     origins: np.ndarray,
     dirs: np.ndarray,
@@ -130,7 +148,11 @@ def gather_hdr(arrays: dict[str, np.ndarray], lights: tuple[AnyLight, ...]) -> n
         if not np.any(hits):
             continue
         emission = np.asarray(light.color, dtype=np.float64) * float(light.intensity)
-        np.add.at(result, seg_pixel[hits], throughput[hits] * emission[None, :])
+        _accumulate_rows(
+            result,
+            seg_pixel[hits],
+            throughput[hits] * emission[None, :],
+        )
 
     result /= np.maximum(n_paths, 1.0)[:, None]
     return result.reshape((height, width, 3))

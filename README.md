@@ -56,6 +56,9 @@ python -m pytest
 python -m ruff check .
 ```
 
+Measured bake/gather optimizations and reproduction commands are recorded in
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
 Package the add-on zip:
 
 ```bash
@@ -68,7 +71,7 @@ The package command writes `dist/Blender-NRP.zip`, which can be installed throug
 
 For a local development install, either install the generated zip in Blender or place the repository on Blender's add-on search path so the `blender_nrp` package is importable.
 
-The add-on exposes a `Blender-NRP` panel in Scene properties with two capture backends: `cycles_capture` (V2 default — Python-driven multi-bounce Lambertian transport over `scene.ray_cast` with real Cycles G-buffer passes and an A/B PSNR against a Cycles reference render in `bake_report.json`) and the V1 `stock_blender_hemi` fallback (first-hit + deterministic hemisphere spokes). Neither is claimed to be an exact Cycles kernel capture; the reports state the approximations.
+The add-on exposes a `Blender-NRP` panel in Scene properties with two capture backends: `cycles_capture` (V2 default — Python-driven multi-bounce Lambertian transport over a cached BVH of the evaluated Blender scene, with a reported `scene.ray_cast` fallback, real Cycles G-buffer passes, and an A/B PSNR against a Cycles reference render in `bake_report.json`) and the V1 `stock_blender_hemi` fallback (first-hit + deterministic hemisphere spokes). Neither is claimed to be an exact Cycles kernel capture; the reports state the approximations.
 
 ## Tested Fixture Workflow
 

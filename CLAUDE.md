@@ -85,8 +85,9 @@ blender_nrp/
                       sampling.py, train.py (pool training, cosine LR, checkpoint/resume),
                       optimize.py (differentiable multi-light solve), relight.py
   backends/           PathCacheBackend Protocol + _output.py (shared cache/metadata/report
-                      writer) + cycles_capture.py (V2: Python-driven multi-bounce over
-                      scene.ray_cast, Cycles G-buffer passes with 4.x/5.x compositor API
+                      writer) + cycles_capture.py (V2: Python-driven multi-bounce over a
+                      cached evaluated-scene BVH with scene.ray_cast fallback, Cycles
+                      G-buffer passes with 4.x/5.x compositor API
                       support, A/B PSNR vs a real Cycles emissive-sphere render, generator
                       bake_steps() for modal progress/cancel) + stock_blender_hemi.py
                       (V1 fallback: first-hit + deterministic hemisphere spokes)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from blender_nrp.core import gather
 from blender_nrp.core.gather import gather_relight, segment_hits_sphere
 from blender_nrp.core.lights import LightRig, SphereLight
 
@@ -68,3 +69,34 @@ def test_gather_relight_zero_paths_pixel_is_black():
     )
     image = gather_relight(arrays, rig)
     assert np.all(image == 0.0)
+
+
+def test_accumulate_rows_sums_repeated_pixel_hits_per_channel():
+    """Catches dropping or overwriting repeated segment contributions."""
+    accumulate_rows = getattr(gather, "_accumulate_rows", None)
+    assert accumulate_rows is not None, "vectorized row accumulation is unavailable"
+    target = np.full((4, 3), 0.25, dtype=np.float64)
+    pixels = np.array([2, 0, 2, 2], dtype=np.int64)
+    values = np.array(
+        [
+            [1.0, 10.0, 100.0],
+            [2.0, 20.0, 200.0],
+            [3.0, 30.0, 300.0],
+            [-0.5, -5.0, -50.0],
+        ],
+        dtype=np.float64,
+    )
+
+    accumulate_rows(target, pixels, values)
+
+    np.testing.assert_array_equal(
+        target,
+        np.array(
+            [
+                [2.25, 20.25, 200.25],
+                [0.25, 0.25, 0.25],
+                [3.75, 35.25, 350.25],
+                [0.25, 0.25, 0.25],
+            ]
+        ),
+    )

@@ -1,13 +1,13 @@
 """Cycles-instrumented multi-bounce path-capture backend.
 
 Practical route per the V2 goal prompt: sampling is driven from Python — camera rays
-through the fixed camera's frustum, nearest-hit queries via `scene.ray_cast` over the
-evaluated depsgraph, cosine-weighted Lambertian bounces with albedo read from each
-material's Principled BSDF Base Color — while the G-buffer aux (albedo/normal/depth/
-position) comes from real Cycles render passes (denoising albedo + Normal/Depth/
-Position) when a render is possible, falling back to the tracer's own first-hit
-buffers otherwise. A true Cycles-kernel hook remains a stretch goal; the report names
-every approximation.
+through the fixed camera's frustum, nearest-hit queries over one cached BVH of the
+evaluated depsgraph (`scene.ray_cast` is the reported fallback), cosine-weighted
+Lambertian bounces with albedo read from each material's Principled BSDF Base Color —
+while the G-buffer aux (albedo/normal/depth/position) comes from real Cycles render
+passes (denoising albedo + Normal/Depth/Position) when a render is possible, falling
+back to the tracer's own first-hit buffers otherwise. A true Cycles-kernel hook remains
+a stretch goal; the report names every approximation.
 
 Escape segments are recorded with t_max = inf (V1 never wrote escape segments).
 
@@ -22,6 +22,7 @@ progress updates and cancellation; `bake()` simply drains it.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -35,12 +36,13 @@ from .interface import BakeResult, BakeSettings
 
 id = "cycles_capture"
 label = "Cycles Capture"
-BACKEND_VERSION = "1.0"
+BACKEND_VERSION = "1.1"
 
 APPROXIMATION_LIMITS = [
     "BSDF model is Lambertian-diffuse only (cosine-weighted sampling with Principled "
     "Base Color albedo); glossy/transmissive transport is not captured.",
-    "Sampling is Python-driven over scene.ray_cast, not a Cycles kernel hook; "
+    "Sampling is Python-driven over a cached Blender BVH (scene.ray_cast fallback), "
+    "not a Cycles kernel hook; "
     "path budgets are paper-scale (preview resolutions), not production renders.",
     "No next-event estimation or MIS in the capture; agreement with Cycles is "
     "reported as PSNR, not claimed exact.",
@@ -62,12 +64,34 @@ def psnr(pred: np.ndarray, ref: np.ndarray) -> float:
 
 
 class BlenderRayCaster:
-    """Batched RayCaster over `scene.ray_cast` (per-ray Python loop inside)."""
+    """Batched ray caster over one cached BVH of the evaluated Blender scene.
+
+    ``scene.ray_cast`` repeats Blender's scene/depsgraph dispatch for every ray.
+    A bake is static, so building one world-space BVH up front preserves evaluated
+    meshes and instances while removing that repeated dispatch. Construction fails
+    closed to the original ``scene.ray_cast`` path for unsupported scenes.
+    """
+
+    _MESHABLE_TYPES = frozenset({"MESH", "CURVE", "SURFACE", "FONT", "META"})
 
     def __init__(self, scene: Any, depsgraph: Any):
         self.scene = scene
         self.depsgraph = depsgraph
         self._albedo_cache: dict[str, np.ndarray] = {}
+        self._bvh = None
+        self._polygon_albedo = np.zeros((0, 3), dtype=np.float64)
+        self.acceleration = "scene_ray_cast"
+        self.bvh_vertices = 0
+        self.bvh_polygons = 0
+        self.bvh_build_seconds = 0.0
+        self.bvh_fallback_reason: str | None = None
+        try:
+            self._build_evaluated_scene_bvh()
+        except Exception as exc:
+            # Correctness fallback: scene.ray_cast is the pre-1.1 implementation.
+            self._bvh = None
+            self._polygon_albedo = np.zeros((0, 3), dtype=np.float64)
+            self.bvh_fallback_reason = f"{type(exc).__name__}: {exc}"
 
     def _albedo(self, obj: Any) -> np.ndarray:
         key = obj.name if obj is not None else ""
@@ -93,7 +117,55 @@ class BlenderRayCaster:
         self._albedo_cache[key] = albedo
         return albedo
 
-    def cast(self, origins: np.ndarray, dirs: np.ndarray):
+    def _build_evaluated_scene_bvh(self) -> None:
+        from mathutils.bvhtree import BVHTree
+
+        started = time.perf_counter()
+        vertices = []
+        polygons = []
+        polygon_albedo = []
+        for instance in self.depsgraph.object_instances:
+            obj = instance.object
+            if getattr(obj, "type", None) not in self._MESHABLE_TYPES:
+                continue
+            mesh = obj.to_mesh()
+            if mesh is None:
+                raise RuntimeError(f"could not evaluate geometry for {obj.name!r}")
+            try:
+                base = len(vertices)
+                matrix = instance.matrix_world
+                vertices.extend(matrix @ vertex.co for vertex in mesh.vertices)
+                albedo = self._albedo(obj)
+                for polygon in mesh.polygons:
+                    polygons.append(tuple(base + vertex for vertex in polygon.vertices))
+                    polygon_albedo.append(albedo)
+            finally:
+                obj.to_mesh_clear()
+
+        if not polygons:
+            raise RuntimeError("evaluated scene contains no mesh polygons")
+        tree = BVHTree.FromPolygons(vertices, polygons, all_triangles=False)
+        if tree is None:
+            raise RuntimeError("Blender did not construct the evaluated-scene BVH")
+        self._bvh = tree
+        self._polygon_albedo = np.asarray(polygon_albedo, dtype=np.float64)
+        self.acceleration = "global_bvh"
+        self.bvh_vertices = len(vertices)
+        self.bvh_polygons = len(polygons)
+        self.bvh_build_seconds = time.perf_counter() - started
+
+    def report(self) -> dict[str, Any]:
+        report: dict[str, Any] = {
+            "ray_cast_acceleration": self.acceleration,
+            "bvh_vertices": self.bvh_vertices,
+            "bvh_polygons": self.bvh_polygons,
+            "bvh_build_seconds": self.bvh_build_seconds,
+        }
+        if self.bvh_fallback_reason is not None:
+            report["bvh_fallback_reason"] = self.bvh_fallback_reason
+        return report
+
+    def _cast_scene(self, origins: np.ndarray, dirs: np.ndarray):
         from mathutils import Vector
 
         n = origins.shape[0]
@@ -104,20 +176,52 @@ class BlenderRayCaster:
         albedo = np.zeros((n, 3), dtype=np.float64)
         for i in range(n):
             origin = Vector(origins[i])
+            direction = Vector(dirs[i])
             ok, location, hit_normal, _index, obj, _matrix = self.scene.ray_cast(
-                self.depsgraph, origin, Vector(dirs[i])
+                self.depsgraph, origin, direction
             )
             if not ok:
                 continue
             hit[i] = True
             position[i] = location[:]
             face_normal = Vector(hit_normal).normalized()
-            # Orient the shading normal against the incoming ray.
-            if face_normal.dot(Vector(dirs[i])) > 0.0:
+            if face_normal.dot(direction) > 0.0:
                 face_normal = -face_normal
             normal[i] = face_normal[:]
             t[i] = (location - origin).length
             albedo[i] = self._albedo(obj)
+        return hit, t, position, normal, albedo
+
+    def cast(self, origins: np.ndarray, dirs: np.ndarray):
+        if self._bvh is None:
+            return self._cast_scene(origins, dirs)
+
+        n = origins.shape[0]
+        hit = np.zeros(n, dtype=bool)
+        t = np.zeros(n, dtype=np.float64)
+        position = np.zeros((n, 3), dtype=np.float64)
+        normal = np.zeros((n, 3), dtype=np.float64)
+        albedo = np.zeros((n, 3), dtype=np.float64)
+        ray_cast = self._bvh.ray_cast
+        for i in range(n):
+            direction = dirs[i]
+            location, face_normal, polygon_index, distance = ray_cast(origins[i], direction)
+            if location is None:
+                continue
+            hit[i] = True
+            position[i] = location
+            # Avoid Vector.dot's per-ray Python-sequence conversion for the numpy
+            # direction row; this orientation check sits in the innermost loop.
+            if (
+                face_normal.x * direction[0]
+                + face_normal.y * direction[1]
+                + face_normal.z * direction[2]
+                > 0.0
+            ):
+                face_normal.negate()
+            normal[i] = face_normal
+            t[i] = distance
+            albedo[i] = self._polygon_albedo[polygon_index]
         return hit, t, position, normal, albedo
 
 
@@ -439,9 +543,16 @@ def bake_steps(
     if in_blender:
         origin, corners, camera_id = _camera_frame(context, settings)
         caster = BlenderRayCaster(context.scene, context.evaluated_depsgraph_get())
+        ray_cast_report = caster.report()
+        if caster.bvh_fallback_reason is not None:
+            warnings.append(
+                "Evaluated-scene BVH unavailable; using scene.ray_cast fallback: "
+                f"{caster.bvh_fallback_reason}"
+            )
         blender_file_name = bpy.data.filepath or None
     else:
         caster = AnalyticRoomCaster()
+        ray_cast_report = {"ray_cast_acceleration": "analytic_room_vectorized"}
         origin = np.array([0.0, 3.5, 1.5])
         # Simple pinhole looking into the room along -Y.
         corners = {
@@ -501,6 +612,7 @@ def bake_steps(
         "max_bounces": settings.max_bounces,
         "gbuffer_source": gbuffer_source,
         "escape_segments": int(np.sum(~np.isfinite(arrays["seg_tmax"]))),
+        **ray_cast_report,
     }
 
     if settings.reference_check:

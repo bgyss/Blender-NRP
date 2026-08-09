@@ -3,7 +3,8 @@
 V2 (shipped, `v0.2.0-alpha`) reached parity with the `nrp` reference: real multi-bounce
 capture, genuine torch training, gradient light solving, quad lights, packed caches, and
 a live in-Blender preview. But it is honest about its own ceiling: sampling is
-Python-driven over `scene.ray_cast`, the BSDF model is Lambertian-diffuse only, and the
+Python-driven over a cached evaluated-scene BVH with a reported `scene.ray_cast`
+fallback, the BSDF model is Lambertian-diffuse only, and the
 practical envelope is ~64–256 px at 16–128 paths/pixel — minutes on an M1, and an M1 is
 the *fast* case for the current code because nothing GPU-accelerates the bake at all.
 
